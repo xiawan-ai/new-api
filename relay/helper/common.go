@@ -244,8 +244,15 @@ func StringData(c *gin.Context, str string) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
+	renderErrors := len(c.Errors)
 	c.Render(-1, common.CustomEvent{Data: "data: " + str})
-	return FlushWriter(c)
+	err := FlushWriter(c)
+	if err == nil && len(c.Errors) == renderErrors {
+		if timing := common.GetRelayRequestTiming(c.Request); timing != nil {
+			timing.ObserveChatFlush(str)
+		}
+	}
+	return err
 }
 
 func PingData(c *gin.Context) error {
