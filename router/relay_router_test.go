@@ -1,18 +1,28 @@
 package router
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,6 +152,146 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 			// The relay looks for a Gemini channel serving the model; there is none.
 			assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
 			assert.Contains(t, recorder.Body.String(), `"code":"model_not_found"`)
+		})
+	}
+}
+
+func TestChatRelayRequestTiming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	var logs bytes.Buffer
+	previousWriter := gin.DefaultWriter
+	gin.DefaultWriter = &logs
+	t.Cleanup(func() {
+		constant.StreamingTimeout = previousTimeout
+		gin.DefaultWriter = previousWriter
+	})
+
+	const payload = `{"model":"timing-fixture","stream":true,"messages":[{"role":"user","content":"private-prompt-fixture"}]}`
+	const firstFrame = `{"id":"fixture","model":"timing-fixture","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"private-reasoning-fixture"}}]}`
+	const answerFrame = `{"id":"fixture","model":"timing-fixture","choices":[{"index":0,"delta":{"content":"private-answer-fixture"}}]}`
+	const usageFrame = `{"id":"fixture","model":"timing-fixture","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.Equal(t, payload, string(body))
+		assert.Empty(t, r.Header.Get("Content-Encoding"))
+		if r.URL.Path == "/unavailable" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, ": keepalive\n\ndata: %s\n\n", firstFrame)
+		if r.URL.Path != "/no-text" {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", answerFrame)
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", usageFrame)
+	}))
+	t.Cleanup(upstream.Close)
+
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	_, err := io.WriteString(gz, payload)
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+
+	var baseline string
+	for _, tc := range []struct {
+		name, bps, path, target string
+		wantLog, wantText       bool
+	}{
+		{"disabled", "0", "/v1/chat/completions", "/text", false, true},
+		{"sampled", "10000", "/v1/chat/completions", "/text", true, true},
+		{"no text", "10000", "/v1/chat/completions", "/no-text", true, false},
+		{"other endpoint", "10000", "/v1/completions", "/text", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RELAY_REQUEST_TIMING_SAMPLE_BPS", tc.bps)
+			logs.Reset()
+			engine := gin.New()
+			engine.Use(middleware.RequestId())
+			if timing := middleware.RelayRequestTimings(); timing != nil {
+				engine.Use(timing)
+			}
+			engine.Use(middleware.DecompressRequestMiddleware(), middleware.BodyStorageCleanup())
+			engine.POST(tc.path, func(c *gin.Context) {
+				storage, err := common.GetBodyStorage(c)
+				require.NoError(t, err)
+				for i, suffix := range []string{"/unavailable", tc.target} {
+					body, err := storage.NewReader()
+					require.NoError(t, err)
+					req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstream.URL+suffix, body)
+					require.NoError(t, err)
+					req.ContentLength = storage.Size()
+					req.Header.Set("Authorization", "Bearer private-upstream-fixture")
+					info := &relaycommon.RelayInfo{
+						IsStream:           true,
+						RelayFormat:        types.RelayFormatOpenAI,
+						ShouldIncludeUsage: true,
+						DisablePing:        true,
+						ChannelMeta:        &relaycommon.ChannelMeta{ChannelId: i + 1, UpstreamModelName: "timing-fixture"},
+					}
+					resp, err := channel.DoRequest(c, req, info)
+					require.NoError(t, err)
+					if i == 0 {
+						require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+						require.NoError(t, resp.Body.Close())
+						continue
+					}
+					usage, relayErr := openai.OaiStreamHandler(c, info, resp)
+					require.Nil(t, relayErr)
+					require.NotNil(t, usage)
+					assert.Equal(t, 3, usage.TotalTokens)
+				}
+			})
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(compressed.Bytes()))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", "gzip")
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Contains(t, w.Body.String(), "data: [DONE]")
+			if tc.name == "disabled" {
+				baseline = w.Body.String()
+			}
+			if tc.wantText {
+				assert.Equal(t, baseline, w.Body.String(), "timing must leave the SSE wire unchanged")
+			}
+
+			if !tc.wantLog {
+				assert.NotContains(t, logs.String(), "relay_request_timing ")
+				return
+			}
+			var sample ojson.Result
+			for line := range strings.SplitSeq(logs.String(), "\n") {
+				if _, event, ok := strings.Cut(line, " | relay_request_timing "); ok {
+					require.False(t, sample.Exists(), "only one timing record per request")
+					assert.Contains(t, line, w.Header().Get(common.RequestIdKey))
+					assert.NotContains(t, line, "private-")
+					sample = ojson.Parse(event)
+				}
+			}
+			require.True(t, sample.IsObject())
+			assert.Equal(t, int64(compressed.Len()), sample.Get("ingress_wire_bytes").Int())
+			assert.Equal(t, int64(len(payload)), sample.Get("ingress_decoded_bytes").Int())
+			assert.Equal(t, "gzip", sample.Get("content_encoding").String())
+			assert.Equal(t, int64(2), sample.Get("upstream_attempt_count").Int())
+			attempts := sample.Get("upstream_attempts").Array()
+			require.Len(t, attempts, 2)
+			assert.Equal(t, int64(1), attempts[0].Get("channel_id").Int())
+			assert.Equal(t, int64(http.StatusServiceUnavailable), attempts[0].Get("http_status").Int())
+			assert.False(t, attempts[0].Get("first_sse_ms").Exists())
+			assert.Equal(t, int64(2), attempts[1].Get("channel_id").Int())
+			assert.Equal(t, int64(len(payload)), attempts[1].Get("request_body_bytes").Int())
+			for _, field := range []string{"get_conn_ms", "got_conn_ms", "connection_reused", "headers_written_ms", "request_written_ms", "first_response_byte_ms", "response_headers_ms", "first_sse_ms"} {
+				assert.True(t, attempts[1].Get(field).Exists(), field)
+			}
+			assert.True(t, sample.Get("body_complete_ms").Exists())
+			assert.True(t, sample.Get("downstream_first_sse_flushed_ms").Exists())
+			assert.Equal(t, tc.wantText, attempts[1].Get("first_text_ms").Exists())
+			assert.Equal(t, tc.wantText, sample.Get("downstream_first_chat_text_flushed_ms").Exists())
 		})
 	}
 }

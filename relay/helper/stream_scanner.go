@@ -273,6 +273,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	// Scanner goroutine with improved error handling
 	wg.Add(1)
 	common.RelayCtxGo(ctx, func() {
+		upstreamTiming := common.GetRelayUpstreamTiming(resp)
 		defer func() {
 			close(dataChan)
 			if r := recover(); r != nil {
@@ -308,6 +309,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 			if data != "[DONE]" {
 				info.SetFirstResponseTime()
+				if upstreamTiming != nil && upstreamTiming.ObserveSSE(data) {
+					upstreamTiming = nil
+				}
 				info.ReceivedResponseCount++
 
 				select {

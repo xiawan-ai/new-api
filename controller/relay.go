@@ -137,6 +137,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
+	timing := common.GetRelayRequestTiming(c.Request)
+	if timing != nil {
+		timing.MarkRequestValidated(relayInfo.IsStream)
+	}
 	defer func() {
 		recovered := recover()
 		resultErr := newAPIError
@@ -159,6 +163,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	if newAPIError = relay.PrepareRequestBilling(c, relayInfo); newAPIError != nil {
 		return
+	}
+	if timing != nil {
+		timing.MarkBillingPrepared()
 	}
 	defer func() {
 		newAPIError = relay.RefundFailedRequestBilling(c, relayInfo, newAPIError)
