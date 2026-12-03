@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"math/rand/v2"
 	"net/http"
 	"os"
 	"strconv"
@@ -11,28 +10,27 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RelayRequestTimings reads the startup sample rate and samples only HTTP Chat
-// Completions, before decompression. A nil handler means sampling is disabled.
+// RelayRequestTimings records every HTTP Chat Completions request when enabled,
+// before decompression. A nil handler means diagnostics are disabled.
 func RelayRequestTimings() gin.HandlerFunc {
-	value := os.Getenv("RELAY_REQUEST_TIMING_SAMPLE_BPS")
+	value := os.Getenv("RELAY_REQUEST_TIMING_ENABLED")
 	if value == "" {
 		return nil
 	}
-	sampleBPS, err := strconv.Atoi(value)
-	if err != nil || sampleBPS < 0 || sampleBPS > 10000 {
-		common.SysError(common.LogText("RELAY_REQUEST_TIMING_SAMPLE_BPS must be between 0 and 10000; relay request timing is disabled"))
+	enabled, err := strconv.ParseBool(value)
+	if err != nil {
+		common.SysError(common.LogText("RELAY_REQUEST_TIMING_ENABLED must be true or false; relay request timing is disabled"))
 		return nil
 	}
-	if sampleBPS == 0 {
+	if !enabled {
 		return nil
 	}
 	return func(c *gin.Context) {
-		if c.Request.Method != http.MethodPost || c.FullPath() != "/v1/chat/completions" ||
-			(sampleBPS < 10000 && rand.IntN(10000) >= sampleBPS) {
+		if c.Request.Method != http.MethodPost || c.FullPath() != "/v1/chat/completions" {
 			c.Next()
 			return
 		}
-		req, timing := common.StartRelayRequestTiming(c.Request, sampleBPS)
+		req, timing := common.StartRelayRequestTiming(c.Request)
 		c.Request = req
 		c.Next()
 
