@@ -198,16 +198,17 @@ func TestChatRelayRequestTiming(t *testing.T) {
 
 	var baseline string
 	for _, tc := range []struct {
-		name, bps, path, target string
-		wantLog, wantText       bool
+		name, enabled, path, target string
+		wantLog, wantText           bool
 	}{
-		{"disabled", "0", "/v1/chat/completions", "/text", false, true},
-		{"sampled", "10000", "/v1/chat/completions", "/text", true, true},
-		{"no text", "10000", "/v1/chat/completions", "/no-text", true, false},
-		{"other endpoint", "10000", "/v1/completions", "/text", false, true},
+		{"disabled", "false", "/v1/chat/completions", "/text", false, true},
+		{"enabled", "true", "/v1/chat/completions", "/text", true, true},
+		{"no text", "true", "/v1/chat/completions", "/no-text", true, false},
+		{"other endpoint", "true", "/v1/completions", "/text", false, true},
+		{"invalid setting", "invalid", "/v1/chat/completions", "/text", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("RELAY_REQUEST_TIMING_SAMPLE_BPS", tc.bps)
+			t.Setenv("RELAY_REQUEST_TIMING_ENABLED", tc.enabled)
 			logs.Reset()
 			engine := gin.New()
 			engine.Use(middleware.RequestId())
@@ -277,6 +278,7 @@ func TestChatRelayRequestTiming(t *testing.T) {
 			assert.Equal(t, int64(compressed.Len()), sample.Get("ingress_wire_bytes").Int())
 			assert.Equal(t, int64(len(payload)), sample.Get("ingress_decoded_bytes").Int())
 			assert.Equal(t, "gzip", sample.Get("content_encoding").String())
+			assert.False(t, sample.Get("sample_bps").Exists())
 			assert.Equal(t, int64(2), sample.Get("upstream_attempt_count").Int())
 			attempts := sample.Get("upstream_attempts").Array()
 			require.Len(t, attempts, 2)

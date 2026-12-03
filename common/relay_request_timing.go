@@ -18,8 +18,8 @@ const maxRelayTimingAttempts = 8
 type relayTimingKey struct{}
 type relayUpstreamTimingKey struct{}
 
-// RelayRequestTiming collects a bounded sample without retaining request or
-// response content. All timestamps are elapsed milliseconds from gateway entry.
+// RelayRequestTiming collects one bounded diagnostic record without retaining
+// request or response content. Timestamps are milliseconds from gateway entry.
 type RelayRequestTiming struct {
 	started   time.Time
 	wireBytes atomic.Int64
@@ -29,7 +29,6 @@ type RelayRequestTiming struct {
 }
 
 type relayTimingSample struct {
-	SampleBPS                 int                   `json:"sample_bps"`
 	HTTPStatus                int                   `json:"http_status"`
 	RequestElapsedMS          int64                 `json:"request_elapsed_ms"`
 	ClientCanceled            bool                  `json:"client_canceled,omitempty"`
@@ -83,7 +82,7 @@ type relayUpstreamSample struct {
 // StartRelayRequestTiming wraps the inbound reader before request decompression.
 // Wire bytes are HTTP body payload bytes read by the application, excluding
 // HTTP framing/TLS overhead (and may be partial when reading is interrupted).
-func StartRelayRequestTiming(req *http.Request, sampleBPS int) (*http.Request, *RelayRequestTiming) {
+func StartRelayRequestTiming(req *http.Request) (*http.Request, *RelayRequestTiming) {
 	encoding := req.Header.Get("Content-Encoding")
 	switch encoding {
 	case "", "identity":
@@ -94,7 +93,7 @@ func StartRelayRequestTiming(req *http.Request, sampleBPS int) (*http.Request, *
 	}
 	timing := &RelayRequestTiming{
 		started: time.Now(),
-		sample:  relayTimingSample{SampleBPS: sampleBPS, ContentEncoding: encoding},
+		sample:  relayTimingSample{ContentEncoding: encoding},
 	}
 	req = req.WithContext(context.WithValue(req.Context(), relayTimingKey{}, timing))
 	if req.Body != nil && req.Body != http.NoBody {
